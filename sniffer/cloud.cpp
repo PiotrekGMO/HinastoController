@@ -8,6 +8,7 @@
 #include <Update.h>
 #include <time.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include "control.h"
 // Signed updates are optional: a build that has a public key (sniffer/signing_key.h, made by tools/ota-sign.py keygen)
 // accepts only images that carry a valid signature of the maker; without the file every image the server offers is taken.
@@ -40,6 +41,11 @@ static bool otaStarted = false;
 static const uint32_t WIFI_RADIO_CYCLE_MS = 300000;  // after this long without WiFi the radio is switched off and on now and then
 static const uint32_t WIFI_RESTART_MS = 900000;      // ... and after this long the controller restarts
 static uint8_t reconnectN = 0;
+static const uint32_t SERVER_RESTART_S = 600;  // WiFi is up but no sync succeeded for this long: restart (clears a stuck TLS stack)
+static volatile bool noServer = false;
+static volatile uint32_t noServerAt = 0;
+static inline uint32_t nowS() { return (uint32_t)(esp_timer_get_time() / 1000000LL); }
+static void markNoServer() { if (!noServer) { noServerAt = nowS(); noServer = true; } }
 static const int MAX_ACKS = 6;  // more finished commands wait in the queue of control.cpp for the next sync
 static Ack ackBuf[MAX_ACKS];
 static int ackN = 0;
@@ -323,6 +329,7 @@ static void syncTask(void*) {
   int badRequests = 0;
   uint32_t failures = 0;
   for (;;) {
+    controlBeat(true);
     if (hold || WiFi.status() != WL_CONNECTED) {
       if (WiFi.status() != WL_CONNECTED) state = CS_WIFI_DOWN;
       vTaskDelay(pdMS_TO_TICKS(500));
@@ -330,6 +337,7 @@ static void syncTask(void*) {
     }
     if (needsClock(cfg) && !cloudSyncTime(10000) && !cloudTimeFromServer(cfg)) {
       state = CS_NO_SERVER;
+      markNoServer();
       wlog(L_NO_TIME_CERT);
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
@@ -357,6 +365,7 @@ static void syncTask(void*) {
     uint32_t wait = 3000;
     if (code == 200) {
       failures = 0;
+      noServer = false;
       badRequests = 0;
       String status;
       field(resp, "status", status);
@@ -374,6 +383,7 @@ static void syncTask(void*) {
       }
     } else {
       state = CS_NO_SERVER;
+      markNoServer();
       failures++;
       if (code == 400) {  // the server refuses this very body: drop what it may not like, or we would never get through
         if (++badRequests >= 3) { ackN = 0; logSent = lastLog; badRequests = 0; wlog(L_SRV_400); }
@@ -416,13 +426,14 @@ void cloudLoop() {
     ArduinoOTA.handle();
 #endif
     reconnectN = 0;
+    if (noServer && !hold && nowS() - noServerAt > SERVER_RESTART_S) controlRestart(RW_SERVER);
   } else {
-    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); reconnectN = 0; lastReconnect = now; }
+    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); reconnectN = 0; lastReconnect = now; noServer = false; }
     if (hold) return;  // the setup portal is testing a network of its own
     uint32_t down = now - wifiDownSince;
     // The link may be stuck in a state the driver's own retries do not leave (seen after a router failure), so the
     // attempts get harder with time: a retry, then a fresh join, then the whole radio off and on, and in the end a restart.
-    if (down > WIFI_RESTART_MS) { wlog(L_WIFI_RESTART); delay(100); ESP.restart(); }
+    if (down > WIFI_RESTART_MS) controlRestart(RW_WIFI);
     if (now - lastReconnect < (reconnectN < 3 ? 8000UL : 20000UL)) return;
     lastReconnect = now;
     reconnectN++;

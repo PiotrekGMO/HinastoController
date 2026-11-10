@@ -6,7 +6,7 @@
 #include "settings.h"
 #include "lang.h"
 
-#define FW_VERSION 25  // bump on every release so the log and the panel show which firmware runs
+#define FW_VERSION 26  // bump on every release so the log and the panel show which firmware runs
 
 extern SemaphoreHandle_t radioMux;  // the CC1101 is shared between the serial console and the worker task
 
@@ -19,6 +19,11 @@ bool controlFindRemote(int seconds, HeaterId& out, int* heard);
 bool controlIdle();                      // no job running or waiting: a good moment to restart for an update
 void controlLinkOk();                    // the cloud client got a good, approved answer: resets the failsafe timer
 void controlFailsafe();                  // call often from loop(): switches the heater off when the link has been lost for long
+enum RestartWhy : uint8_t { RW_NONE, RW_WIFI, RW_SERVER };
+void controlRestart(RestartWhy why);     // remembers the reason across the restart (logged at the next boot), then restarts
+void controlBeat(bool sync);             // a task reports progress: true = sync task, false = heater task
+bool controlTasksAlive(bool syncExpected);  // both tasks made progress lately
+void controlWatchdogStart();             // call from setup(); loop() must then feed it (esp_task_wdt_reset)
 void controlSetOtaBusy(bool busy);       // an OTA update is running: leave the radio alone
 void controlSetVerbose(bool on);         // also log every raw frame (serial console: "verbose 1")
 

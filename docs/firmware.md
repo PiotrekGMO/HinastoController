@@ -119,3 +119,11 @@ logic is tested by `tools/failsafe-test.cpp`.
 
 WiFi recovery: every 8 s (later 20 s) a reconnect or a fresh join, after 5 min the radio is switched off and on now and
 then, after 15 min the controller restarts. The heater is already off by then.
+
+## Automatic restarts and the watchdog
+
+The controller restarts itself when it is stuck: after 15 min without WiFi, after 10 min with WiFi but without one successful
+sync (a stuck TLS stack), and by the hardware watchdog when the heater task, the sync task or `loop()` makes no progress for
+150 s (the chip resets at 180 s). The heater has been switched off by the failsafe long before any of these. The reason is written to
+the log at the next boot (`poprzedni restart: ...`), together with watchdog, panic and brownout resets, so it reaches the panel
+with the first sync. A restart never happens during an update or while the setup portal tests settings.

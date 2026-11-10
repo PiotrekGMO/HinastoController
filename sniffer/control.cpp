@@ -596,7 +596,22 @@ void controlLinkOk() { linkOkAt = secs(); }
 RTC_NOINIT_ATTR static uint32_t rstMark;  // survives a software restart: RST_MAGIC | RestartWhy
 static const uint32_t RST_MAGIC = 0x484E5200;  // "HNR", the reason is in the low byte
 
+// At most FS_MAX_RESTARTS restarts in a row that the controller makes on its own (no WiFi, no server, a hang): a restart
+// that does not cure the problem is not tried again. The count survives a restart (RTC memory) and is cleared by a power-on
+// or by 10 minutes of a working link.
+RTC_NOINIT_ATTR static uint32_t rstCount;  // RST_CNT_MAGIC | restarts so far
+static const uint32_t RST_CNT_MAGIC = 0x484E4300;
+static RestartBudget loadBudget() { RestartBudget b; b.used = (rstCount & 0xFFFFFF00) == RST_CNT_MAGIC ? (int)(rstCount & 0xFF) : 0; return b; }
+static void saveBudget(const RestartBudget& b) { rstCount = RST_CNT_MAGIC | (uint32_t)b.used; }
+
 void controlRestart(RestartWhy why) {
+  RestartBudget b = loadBudget();
+  if (!b.take()) {
+    static bool said = false;
+    if (!said) { said = true; wlog(L_RST_LIMIT); }
+    return;
+  }
+  saveBudget(b);
   rstMark = RST_MAGIC | why;
   Serial.flush();
   delay(100);
@@ -615,6 +630,11 @@ static void logResetReason() {
   else if (r == ESP_RST_PANIC) why = L_RST_PANIC;
   else if (r == ESP_RST_BROWNOUT) why = L_RST_BROWNOUT;
   rstMark = 0;
+  RestartBudget b = loadBudget();
+  if (r == ESP_RST_POWERON) b.powerOn();
+  else if (r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT || r == ESP_RST_PANIC)
+    b.selfReset();  // the chip restarted itself: counts too
+  saveBudget(b);
   if (why) wlog(L_RST_PREV, why);
 }
 
@@ -636,6 +656,7 @@ bool controlTasksAlive(bool syncExpected) {
 
 void controlWatchdogStart() {
   beatSync = beatWorker = secs();
+  if (!loadBudget().watchdogAllowed()) return;  // the restarts did not help: no more of them
   esp_task_wdt_config_t c = {};
   c.timeout_ms = WD_HW_S * 1000;
   c.idle_core_mask = 1;  // the ESP32-S2 has one core
@@ -651,6 +672,7 @@ void controlFailsafe() {
   uint32_t now = millis();
   if (!reached(now, next)) return;
   next = now + 2000;
+  { RestartBudget b = loadBudget(); if (b.used) { b.tick(secs(), secs() - linkOkAt < FS_LOST_S); saveBudget(b); } }  // 10 minutes up with a working link clear the count
   Heater& h = heaters[0];
   if (!h.enabled) return;
   FsIn in;

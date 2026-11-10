@@ -189,3 +189,4 @@
 #define L_RST_PANIC "chyba programu (panic)"
 #define L_RST_BROWNOUT "pokles napätia (brownout)"
 #define L_RST_PREV "predchádzajúci reštart: %s"
+#define L_RST_LIMIT "limit 2 reštartov, ďalší reštart až po fungujúcom spojení"

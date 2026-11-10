@@ -189,3 +189,4 @@
 #define L_RST_PANIC "błąd programu (panic)"
 #define L_RST_BROWNOUT "spadek napięcia zasilania"
 #define L_RST_PREV "poprzedni restart: %s"
+#define L_RST_LIMIT "limit 2 restartów, dalej bez restartów do czasu łączności"

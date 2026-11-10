@@ -49,3 +49,29 @@ struct Failsafe {
     return o;
   }
 };
+
+// ---- restarts the controller makes on its own, and the pacing of the sync retries (shared with tools/failsafe-sim.cpp) ----
+static const uint32_t FS_WIFI_RESTART_S = 900;    // no WiFi for this long: restart
+static const uint32_t FS_SERVER_RESTART_S = 600;  // WiFi up, no sync succeeded for this long: restart
+static const int FS_MAX_RESTARTS = 2;             // restarts in a row that the controller makes on its own
+static const uint32_t FS_STABLE_S = 600;          // uptime with a working link that clears the count
+static const uint32_t FS_SYNC_RETRY_MAX_MS = 30000;
+
+// wait before the next sync after `failures` failures in a row
+inline uint32_t fsSyncRetryMs(uint32_t failures, uint32_t capMs = FS_SYNC_RETRY_MAX_MS) {
+  uint32_t w = 3000 + failures * 2000UL;
+  return w > capMs ? capMs : w;
+}
+
+struct RestartBudget {
+  int used = 0;
+  bool take() {  // a restart is about to be made: allowed?
+    if (used >= FS_MAX_RESTARTS) return false;
+    used++;
+    return true;
+  }
+  void selfReset() { if (used < FS_MAX_RESTARTS) used++; }  // found at boot: the chip reset itself (watchdog, panic)
+  void powerOn() { used = 0; }
+  void tick(uint32_t uptimeS, bool linkOk) { if (used && uptimeS > FS_STABLE_S && linkOk) used = 0; }
+  bool watchdogAllowed() const { return used < FS_MAX_RESTARTS; }
+};

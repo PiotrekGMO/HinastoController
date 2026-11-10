@@ -122,8 +122,12 @@ then, after 15 min the controller restarts. The heater is already off by then.
 
 ## Automatic restarts and the watchdog
 
-The controller restarts itself when it is stuck: after 15 min without WiFi, after 10 min with WiFi but without one successful
+The controller restarts itself when it is stuck, **at most twice in a row**: after 15 min without WiFi, after 10 min with WiFi but without one successful
 sync (a stuck TLS stack), and by the hardware watchdog when the heater task, the sync task or `loop()` makes no progress for
 150 s (the chip resets at 180 s). The heater has been switched off by the failsafe long before any of these. The reason is written to
 the log at the next boot (`poprzedni restart: ...`), together with watchdog, panic and brownout resets, so it reaches the panel
 with the first sync. A restart never happens during an update or while the setup portal tests settings.
+
+The count of such restarts (including watchdog and panic resets) is kept across restarts; after two of them the controller does
+not restart on its own any more (and the watchdog is not started), the log says `limit 2 restartów...`. The count is cleared by
+a power-on and after 10 minutes of uptime with a working link.

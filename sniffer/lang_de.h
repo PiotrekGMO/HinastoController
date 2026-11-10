@@ -189,3 +189,4 @@
 #define L_RST_PANIC "Programmfehler (Panic)"
 #define L_RST_BROWNOUT "Spannungseinbruch (Brownout)"
 #define L_RST_PREV "vorheriger Neustart: %s"
+#define L_RST_LIMIT "Neustart-Limit (2) erreicht, keine Neustarts mehr bis zur Verbindung"

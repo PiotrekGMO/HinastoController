@@ -189,3 +189,4 @@
 #define L_RST_PANIC "program fault (panic)"
 #define L_RST_BROWNOUT "power supply dip (brownout)"
 #define L_RST_PREV "previous restart: %s"
+#define L_RST_LIMIT "restart limit (2) reached, no more restarts until the link works"

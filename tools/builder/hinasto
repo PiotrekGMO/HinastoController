@@ -47,6 +47,7 @@ case "$cmd" in
     cd "$WORK"
     g++ -std=c++17 -O2 -Wall tools/smart-test.cpp -o /tmp/smart-test && /tmp/smart-test
     g++ -std=c++17 -O2 -Wall -I sniffer tools/failsafe-test.cpp -o /tmp/failsafe-test && /tmp/failsafe-test
+    g++ -std=c++17 -O2 -Wall -I sniffer tools/failsafe-sim.cpp -o /tmp/failsafe-sim && /tmp/failsafe-sim >/dev/null
     sh tools/test-signing.sh
     ;;
   version)

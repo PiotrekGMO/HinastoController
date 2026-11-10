@@ -675,8 +675,8 @@ void loop() {
   uiTick();
   portalLoop();
   if (!portalActive()) cloudLoop();
+  controlFailsafe();  // also while the portal is open: it needs nothing but the radio
   if (uiPortalRequested() && !portalActive()) portalStart(cfg, false, true);  // the button: the person is at the device
-  else if (cloudWifiLostLong() && !portalActive()) portalStart(cfg, false);  // the WiFi settings may be wrong or the router replaced
   if (Serial.available()) {
     String line = Serial.readStringUntil('\n');
     xSemaphoreTake(radioMux, portMAX_DELAY);  // the web worker task uses the radio too

@@ -37,7 +37,9 @@ static uint32_t wifiDownSince = 0, lastReconnect = 0;
 static bool otaStarted = false;
 #endif
 
-static const uint32_t WIFI_LOST_MS = 180000;  // after this long without WiFi the setup portal may open
+static const uint32_t WIFI_RADIO_CYCLE_MS = 300000;  // after this long without WiFi the radio is switched off and on now and then
+static const uint32_t WIFI_RESTART_MS = 900000;      // ... and after this long the controller restarts
+static uint8_t reconnectN = 0;
 static const int MAX_ACKS = 6;  // more finished commands wait in the queue of control.cpp for the next sync
 static Ack ackBuf[MAX_ACKS];
 static int ackN = 0;
@@ -45,7 +47,6 @@ static uint32_t logSent = 0;  // id of the last log line the server has confirme
 
 void cloudHold(bool h) { hold = h; }
 CloudState cloudState() { return state; }
-bool cloudWifiLostLong() { return wifiDownSince && millis() - wifiDownSince > WIFI_LOST_MS; }
 
 // the certificate check needs the clock
 bool cloudSyncTime(uint32_t ms) {
@@ -363,6 +364,7 @@ static void syncTask(void*) {
       wait = constrain(retry, 1, 600) * 1000UL;
       if (status == "approved") {
         state = CS_ONLINE;
+        controlLinkOk();  // the failsafe in control.cpp switches the heater off when this stops
         ackN = 0;
         logSent = lastLog;
         runCommands(resp);
@@ -413,9 +415,29 @@ void cloudLoop() {
     if (!otaStarted) { ArduinoOTA.begin(); otaStarted = true; }
     ArduinoOTA.handle();
 #endif
+    reconnectN = 0;
   } else {
-    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); }
-    if (!hold && now - lastReconnect > 30000) { lastReconnect = now; WiFi.reconnect(); }
+    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); reconnectN = 0; lastReconnect = now; }
+    if (hold) return;  // the setup portal is testing a network of its own
+    uint32_t down = now - wifiDownSince;
+    // The link may be stuck in a state the driver's own retries do not leave (seen after a router failure), so the
+    // attempts get harder with time: a retry, then a fresh join, then the whole radio off and on, and in the end a restart.
+    if (down > WIFI_RESTART_MS) { wlog(L_WIFI_RESTART); delay(100); ESP.restart(); }
+    if (now - lastReconnect < (reconnectN < 3 ? 8000UL : 20000UL)) return;
+    lastReconnect = now;
+    reconnectN++;
+    if (down > WIFI_RADIO_CYCLE_MS && reconnectN % 6 == 0) {
+      WiFi.disconnect(true);
+      delay(200);
+      WiFi.mode(WIFI_STA);
+      WiFi.setHostname(deviceId());
+      WiFi.begin(cfg.ssid, cfg.wpass);
+    } else if (reconnectN % 2 == 0) {
+      WiFi.disconnect(false);
+      WiFi.begin(cfg.ssid, cfg.wpass);
+    } else {
+      WiFi.reconnect();
+    }
   }
 }
 

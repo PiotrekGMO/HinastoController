@@ -180,3 +180,7 @@
 #define P_E_HTTPS_HINT " Pokud je server ve vaší síti a nemá platný certifikát HTTPS, zaškrtněte políčko povolující obyčejné HTTP a zkuste to znovu."
 #define L_E_OTA_NO_TLS "aktualizace odmítnuta: k serveru se nepřipojuje ověřené HTTPS"
 #define L_E_BAD_SIGNATURE "aktualizace odmítnuta: obraz nemá podpis nebo je podpis chybný"
+#define L_FAILSAFE_TRIP "bez spojení se serverem %lu s, vypínám topidlo"
+#define L_FAILSAFE_BACK "spojení se serverem je zpět"
+#define L_STOP_LINK "ztráta spojení"
+#define L_WIFI_RESTART "15 min bez WiFi, restart"

@@ -65,9 +65,8 @@ box *allow plain HTTP* is ticked (for a server in your own network without a val
 clear, and an update is never taken over HTTP.
 
 Who may change a configured controller: the portal opened with the button (or from the serial console) is trusted, the person
-is at the device. A portal that opened **by itself** (no configuration at boot is fine, it needs no key; but also after 3 minutes
-without WiFi) is an open access point on a configured controller, so its form must carry the enrollment key stored in the
-controller. If the server address changes, the controller makes a **new secret** (the old one never reaches another host) and must
+is at the device. A configured controller never opens the portal by itself (it keeps trying to reconnect when the WiFi is lost,
+see Link loss below); an unconfigured one opens it at boot and needs no key. If the server address changes, the controller makes a **new secret** (the old one never reaches another host) and must
 be approved there like a new controller. The enrollment key is sent only until the server has approved the controller. Hold BOOT
 for 10 s for a factory reset (also forgets smart mode; the controller gets a new secret, so delete its old record in the panel).
 
@@ -107,3 +106,16 @@ update or a power failure, a heater that smart was running and that is found sto
 again. A factory reset, or pairing the controller with another heater, forgets smart mode. Time is counted in seconds of a
 64-bit clock, and deadlines in `control.cpp` are compared wrap-safe, so the 49.7 day wrap of `millis()` changes nothing.
 Constants are in `smartcfg`. The thermal model of the simulation is a guess: watch the first runs in the panel console and tune.
+
+## Link loss: the heater is switched off
+
+If the controller has no successful, approved sync with the server for **60 s** (WiFi gone, router dead, server down, sync
+stuck), it switches the heater off on its own (`failsafe.h`, glue in `control.cpp`): it presses power off over the radio,
+confirms "cooling" or "off", and repeats every 30 s while the heater is silent or still running. Smart mode is switched off
+too, so it cannot start the heater again; after the link is back, start smart again from the panel. The check also runs
+for 60 s after boot, so a controller that restarts without a network does not leave a heater running, and it covers a heater
+started with the original remote during the outage. The log shows `awaria łączności...` and `łączność wróciła`. The
+logic is tested by `tools/failsafe-test.cpp`.
+
+WiFi recovery: every 8 s (later 20 s) a reconnect or a fresh join, after 5 min the radio is switched off and on now and
+then, after 15 min the controller restarts. The heater is already off by then.

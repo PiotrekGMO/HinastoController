@@ -180,3 +180,7 @@
 #define P_E_HTTPS_HINT " If the server is in your own network and has no valid HTTPS certificate, tick the box that allows plain HTTP and try again."
 #define L_E_OTA_NO_TLS "update refused: the server is not reached over verified HTTPS"
 #define L_E_BAD_SIGNATURE "update refused: the image has no signature or the signature is wrong"
+#define L_FAILSAFE_TRIP "no contact with the server for %lu s, switching the heater off"
+#define L_FAILSAFE_BACK "contact with the server is back"
+#define L_STOP_LINK "link lost"
+#define L_WIFI_RESTART "no WiFi for 15 min, restarting"

@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <esp_timer.h>
 #include "smart.h"
+#include "failsafe.h"
 #include "textutil.h"
 
 SemaphoreHandle_t radioMux = nullptr;
@@ -568,6 +569,50 @@ static void smartTick() {
   if (xQueueSend(jobQ, &j, 0) == pdTRUE && !h.busy) h.busy = ACT_NAME[j.act];
 }
 
+// Power off wins over everything: it interrupts the running job or the background page walk (the worker clears the
+// flag when the off job starts), goes to the front of the queue, and finds room even when the queue is full.
+static bool queueOff(int hi, int cmdId) {
+  Job j = {(uint8_t)hi, A_OFF, 0, cmdId};
+  abortReq = true;
+  if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) {
+    xQueueReset(jobQ);
+    if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) { abortReq = false; return false; }
+  }
+  if (!heaters[hi].busy) heaters[hi].busy = ACT_NAME[A_OFF];  // reject a second request until the worker has started
+  return true;
+}
+
+// ---- failsafe: no contact with the server for FS_LOST_S seconds -> heater off (logic in failsafe.h) ----
+static volatile uint32_t linkOkAt = 0;  // secs() of the last good sync; set at boot and after a failed update, so those get a grace period
+static Failsafe failsafe;
+
+void controlLinkOk() { linkOkAt = secs(); }
+
+// Called from loop() and not from the worker task on purpose: the worker can be inside a long job (a walk through many
+// levels), and the off request has to interrupt exactly that.
+void controlFailsafe() {
+  static uint32_t next = 0;
+  uint32_t now = millis();
+  if (!reached(now, next)) return;
+  next = now + 2000;
+  Heater& h = heaters[0];
+  if (!h.enabled) return;
+  FsIn in;
+  in.now = secs();
+  in.linkOk = linkOkAt;
+  in.fresh = h.seen && now - h.seen < 20000;
+  in.run = h.run == RUN_OFF ? FS_OFF : h.run == RUN_COOLING ? FS_COOLING : h.run == RUN_UNKNOWN ? FS_UNKNOWN : FS_ACTIVE;
+  in.offPending = h.busy == ACT_NAME[A_OFF];
+  FsOut o = failsafe.step(in);
+  if (o.logBack) wlog(L_FAILSAFE_BACK);
+  if (!o.sendOff) return;
+  if (o.logTrip) {
+    wlog(L_FAILSAFE_TRIP, (unsigned long)FS_LOST_S);
+    smartStop(L_STOP_LINK);  // smart must not start the heater again
+  }
+  if (!queueOff(0, 0)) wlog(L_E_QUEUE_FULL);
+}
+
 // Background routine: poll at the remote's rate; while the heater runs, step through the chamber and voltage
 // pages every infoEveryMs and come back to the main page. It never sets "busy" (the controls stay usable),
 // yields to any queued command, retries a failed read quickly and then falls back to the normal interval.
@@ -735,13 +780,7 @@ bool controlSubmit(int hi, const String& a, int v, int cmdId, String& err) {
     return false;
   }
   if (j.act == A_OFF) {
-    // Power off wins over everything: it interrupts the running job or the background page walk (the worker clears the
-    // flag when the off job starts), goes to the front of the queue, and finds room even when the queue is full.
-    abortReq = true;
-    if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) {
-      xQueueReset(jobQ);
-      if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) { abortReq = false; err = L_E_QUEUE_FULL; return false; }
-    }
+    if (!queueOff(hi, cmdId)) { err = L_E_QUEUE_FULL; return false; }
   } else {
     if (a != "sniff") smartStop(L_STOP_MANUAL);  // the user took over, but only for a command that is really accepted
     if (xQueueSend(jobQ, &j, 0) != pdTRUE) { err = L_E_QUEUE_FULL; return false; }
@@ -824,7 +863,10 @@ bool controlIdle() {
   return !heaters[0].busy && !heaters[1].busy && uxQueueMessagesWaiting(jobQ) == 0;
 }
 
-void controlSetOtaBusy(bool busy) { otaBusy = busy; }
+void controlSetOtaBusy(bool busy) {
+  otaBusy = busy;
+  if (!busy) linkOkAt = secs();  // the sync task was busy with the download: a failed update must not look like a lost link
+}
 void controlSetVerbose(bool on) { logVerbose = on; }
 
 void controlStatus() {
@@ -878,6 +920,7 @@ void controlSetup(const Settings& s) {
       smart.restore(wasOn, tries);  // a heater that smart was running and that is found stopped now ends smart mode
     }
   }
+  linkOkAt = secs();  // grace period after boot: WiFi, clock and TLS need a while
   pinMode(DHT_PWR_PIN, OUTPUT);
   digitalWrite(DHT_PWR_PIN, HIGH);
   envPowerAt = millis();

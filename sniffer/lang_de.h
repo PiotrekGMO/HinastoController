@@ -180,3 +180,7 @@
 #define P_E_HTTPS_HINT " Steht der Server in deinem eigenen Netzwerk und hat kein gültiges HTTPS-Zertifikat, setze das Häkchen für einfaches HTTP und versuche es erneut."
 #define L_E_OTA_NO_TLS "Update abgelehnt: der Server wird nicht über geprüftes HTTPS erreicht"
 #define L_E_BAD_SIGNATURE "Update abgelehnt: das Image hat keine Signatur oder die Signatur ist falsch"
+#define L_FAILSAFE_TRIP "keine Verbindung zum Server seit %lu s, Heizgerät wird ausgeschaltet"
+#define L_FAILSAFE_BACK "Verbindung zum Server wieder da"
+#define L_STOP_LINK "Verbindung verloren"
+#define L_WIFI_RESTART "seit 15 Min. kein WLAN, Neustart"

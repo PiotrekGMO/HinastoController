@@ -180,3 +180,7 @@
 #define P_E_HTTPS_HINT " Jeśli serwer jest w Twojej sieci i nie ma ważnego certyfikatu HTTPS, zaznacz pole zezwalające na zwykłe HTTP i spróbuj jeszcze raz."
 #define L_E_OTA_NO_TLS "aktualizacja odrzucona: serwer nie jest osiągany przez zweryfikowane HTTPS"
 #define L_E_BAD_SIGNATURE "aktualizacja odrzucona: obraz nie ma podpisu albo podpis jest błędny"
+#define L_FAILSAFE_TRIP "brak łączności z serwerem od %lu s, wyłączam grzejnik"
+#define L_FAILSAFE_BACK "łączność z serwerem wróciła"
+#define L_STOP_LINK "utrata łączności"
+#define L_WIFI_RESTART "brak WiFi od 15 min, restart"

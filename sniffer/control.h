@@ -6,7 +6,7 @@
 #include "settings.h"
 #include "lang.h"
 
-#define FW_VERSION 27  // bump on every release so the log and the panel show which firmware runs
+#define FW_VERSION 29  // bump on every release so the log and the panel show which firmware runs
 
 extern SemaphoreHandle_t radioMux;  // the CC1101 is shared between the serial console and the worker task
 

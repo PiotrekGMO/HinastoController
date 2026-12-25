@@ -131,3 +131,19 @@ with the first sync. A restart never happens during an update or while the setup
 The count of such restarts (including watchdog and panic resets) is kept across restarts; after two of them the controller does
 not restart on its own any more (and the watchdog is not started), the log says `limit 2 restartów...`. The count is cleared by
 a power-on and after 10 minutes of uptime with a working link.
+
+## Connection to the server (what the sync does and what its log lines mean)
+
+The sync path keeps one persistent `HTTPClient` and one TLS connection, so a normal sync is a request on an open connection
+and not a new TCP + TLS handshake. When a connection that was kept open turns out to be closed by the server (an immediate
+error `-2`..`-5`), the request is repeated once on a new one. Limits: connect 8 s, TLS handshake 15 s, response 20 s.
+
+A failed request writes `HTTP <code>, TLS <n>, <ms> ms, free/block of the internal heap, PSRAM` to the log, for the first
+failure and then every 20th. Codes: `-1` could not connect or the handshake failed, `-5` connection lost, `-11` no answer in time.
+`TLS` is the last error of the TLS layer: a negative number is a real mbedtls error (`-80` = `-0x50` connection reset by the peer,
+`-29312` = `-0x7280` the peer closed the connection during the handshake); a positive one is only the socket number after a
+successful handshake, so the failure came later. The text in the following `serwer: ...` line can be left over from an earlier error.
+
+When the WiFi drops, the log also says the driver's reason code: 2 authentication expired, 8 the controller left, 15 4-way
+handshake timeout, 200 beacon timeout (the access point went silent), 201 network not found, 205 connection failed.
+Modem sleep is not a cause on the ESP32-S2: the core starts with it off.

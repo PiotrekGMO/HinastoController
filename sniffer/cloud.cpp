@@ -8,7 +8,10 @@
 #include <Update.h>
 #include <time.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <memory>
 #include "control.h"
+#include "failsafe.h"
 // Signed updates are optional: a build that has a public key (sniffer/signing_key.h, made by tools/ota-sign.py keygen)
 // accepts only images that carry a valid signature of the maker; without the file every image the server offers is taken.
 #if __has_include("signing_key.h")
@@ -37,15 +40,28 @@ static uint32_t wifiDownSince = 0, lastReconnect = 0;
 static bool otaStarted = false;
 #endif
 
-static const uint32_t WIFI_LOST_MS = 180000;  // after this long without WiFi the setup portal may open
+static const uint32_t WIFI_RADIO_CYCLE_MS = 300000;  // after this long without WiFi the radio is switched off and on now and then
+static uint8_t reconnectN = 0;
+static volatile bool noServer = false;
+static volatile uint32_t noServerAt = 0;
+static inline uint32_t nowS() { return (uint32_t)(esp_timer_get_time() / 1000000LL); }
+static void markNoServer() { if (!noServer) { noServerAt = nowS(); noServer = true; } }
 static const int MAX_ACKS = 6;  // more finished commands wait in the queue of control.cpp for the next sync
 static Ack ackBuf[MAX_ACKS];
 static int ackN = 0;
 static uint32_t logSent = 0;  // id of the last log line the server has confirmed
 
+// Why the last WiFi drop happened (the driver's reason code): written by the WiFi event task, read by cloudLoop() when it
+// logs the drop, so a log line says whether the access point threw the controller out (200 beacon timeout, 2 auth
+// expired, 15 4-way handshake timeout, 201 network not found, ...) or the link was lost some other way. Modem sleep is
+// not a candidate: on the ESP32-S2 the core starts with it off (WiFiGeneric.cpp, WIFI_PS_NONE).
+static volatile int lastDiscReason = 0;
+static void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lastDiscReason = info.wifi_sta_disconnected.reason;
+}
+
 void cloudHold(bool h) { hold = h; }
 CloudState cloudState() { return state; }
-bool cloudWifiLostLong() { return wifiDownSince && millis() - wifiDownSince > WIFI_LOST_MS; }
 
 // the certificate check needs the clock
 bool cloudSyncTime(uint32_t ms) {
@@ -134,40 +150,75 @@ static bool needsClock(const Settings& s) {
   return !s.insecure && strncmp(s.api, "https://", 8) == 0;
 }
 
+// Time limits of one request. All three together stay well under the failsafe window (FS_LOST_S): the core's own default
+// for the TLS handshake is 120 s, which let one stalled handshake block the sync task for twice that window.
+static const uint32_t TLS_HANDSHAKE_S = 15;
+static const uint32_t CONNECT_TIMEOUT_MS = 8000;
+static const uint32_t RESPONSE_TIMEOUT_MS = 20000;  // the server may be slow (many log lines); a lost response loses commands
+
 // One POST. `reuse` keeps the TLS connection open between calls (the sync task); the probe opens its own.
+// The HTTPClient of the sync path is as persistent as its socket: a local one closes the shared socket in its destructor,
+// which made every sync pay for a full TCP + TLS handshake (about 29,000 a day).
 static int post(const Settings& s, const String& body, String& resp, String& err, bool reuse, bool sendKey) {
   static NetworkClientSecure secureShared;
   static NetworkClient plainShared;
-  NetworkClientSecure secureOwn;
-  NetworkClient plainOwn;
-  bool tls = strncmp(s.api, "https://", 8) == 0;
-  NetworkClientSecure& sc = reuse ? secureShared : secureOwn;
-  NetworkClient& pl = reuse ? plainShared : plainOwn;
-  if (tls) {
-    if (s.insecure) sc.setInsecure();
-    else sc.useBuiltinCACertBundle();
+  static HTTPClient httpShared;
+  static uint32_t failRun = 0;  // requests of the sync path that failed in a row: only to thin out the log
+  std::unique_ptr<NetworkClientSecure> secureOwn;  // the probe has its own objects, the sync path must not build any per call
+  std::unique_ptr<NetworkClient> plainOwn;
+  std::unique_ptr<HTTPClient> httpOwn;
+  if (!reuse) {
+    secureOwn.reset(new NetworkClientSecure);
+    plainOwn.reset(new NetworkClient);
+    httpOwn.reset(new HTTPClient);
   }
-  sc.setTimeout(10);
-
-  HTTPClient http;
-  http.setReuse(reuse);
-  http.setConnectTimeout(8000);
-  http.setTimeout(10000);
+  bool tls = strncmp(s.api, "https://", 8) == 0;
+  NetworkClientSecure& sc = reuse ? secureShared : *secureOwn;
+  NetworkClient& pl = reuse ? plainShared : *plainOwn;
+  HTTPClient& http = reuse ? httpShared : *httpOwn;
   String url = String(s.api) + "/api/v1/sync";
-  bool began = tls ? http.begin(sc, url) : http.begin(pl, url);
-  if (!began) { err = L_E_BAD_SERVER; return -100; }
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Id", deviceId());
-  http.addHeader("X-Device-Secret", s.secret);
-  if (sendKey) http.addHeader("X-Enroll-Key", s.ekey);  // needed to register; once approved the secret is enough
-  int code = http.POST(body);
-  if (code > 0) resp = http.getString();
-  else {
+
+  int code = -100;
+  uint32_t t0 = millis();
+  for (int attempt = 0; attempt < 2; attempt++) {
+    // A connection kept from the last sync may have been closed by the server or a proxy in the meantime: the first write
+    // or read then fails at once. That is not a real failure, so the request is sent once more on a fresh connection.
+    bool wasOpen = reuse && (tls ? sc.connected() : pl.connected());
+    if (tls) {
+      if (s.insecure) sc.setInsecure();
+      else sc.useBuiltinCACertBundle();
+      sc.setHandshakeTimeout(TLS_HANDSHAKE_S);
+    }
+    sc.setTimeout(RESPONSE_TIMEOUT_MS / 1000);
+    http.setReuse(reuse);
+    http.setConnectTimeout(CONNECT_TIMEOUT_MS);
+    http.setTimeout(RESPONSE_TIMEOUT_MS);
+    bool began = tls ? http.begin(sc, url) : http.begin(pl, url);
+    if (!began) { err = L_E_BAD_SERVER; return -100; }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Id", deviceId());
+    http.addHeader("X-Device-Secret", s.secret);
+    if (sendKey) http.addHeader("X-Enroll-Key", s.ekey);  // needed to register; once approved the secret is enough
+    code = http.POST(body);
+    bool stale = code <= 0 && wasOpen && code >= HTTPC_ERROR_CONNECTION_LOST && code <= HTTPC_ERROR_SEND_HEADER_FAILED &&
+                 millis() - t0 < 5000;  // -2 send header, -3 send payload, -4 not connected, -5 connection lost, and quick
+    if (!stale) break;
+    if (tls) sc.stop(); else pl.stop();
+    http.end();
+  }
+
+  if (code > 0) {
+    resp = http.getString();
+    if (reuse) failRun = 0;
+  } else {
     char buf[100] = "";
-    if (tls) sc.lastError(buf, sizeof buf);
-    err = buf[0] ? String(buf) : http.errorToString(code);
-    wlog(L_HTTP_HEAP, code, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-    if (reuse) sc.stop();
+    int tlsErr = tls ? sc.lastError(buf, sizeof buf) : 0;
+    // A positive last_error is not an error: after a good handshake the core leaves the socket number there.
+    err = (tlsErr < 0 && buf[0]) ? String(buf) : http.errorToString(code);
+    if (!reuse || ++failRun == 1 || failRun % 20 == 0)
+      wlog(L_HTTP_HEAP, code, tlsErr, (unsigned long)(millis() - t0), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+           (unsigned)ESP.getFreePsram());
+    if (reuse) { if (tls) sc.stop(); else pl.stop(); }
   }
   http.end();
   return code;
@@ -322,6 +373,7 @@ static void syncTask(void*) {
   int badRequests = 0;
   uint32_t failures = 0;
   for (;;) {
+    controlBeat(true);
     if (hold || WiFi.status() != WL_CONNECTED) {
       if (WiFi.status() != WL_CONNECTED) state = CS_WIFI_DOWN;
       vTaskDelay(pdMS_TO_TICKS(500));
@@ -329,6 +381,7 @@ static void syncTask(void*) {
     }
     if (needsClock(cfg) && !cloudSyncTime(10000) && !cloudTimeFromServer(cfg)) {
       state = CS_NO_SERVER;
+      markNoServer();
       wlog(L_NO_TIME_CERT);
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
@@ -356,6 +409,7 @@ static void syncTask(void*) {
     uint32_t wait = 3000;
     if (code == 200) {
       failures = 0;
+      noServer = false;
       badRequests = 0;
       String status;
       field(resp, "status", status);
@@ -363,6 +417,7 @@ static void syncTask(void*) {
       wait = constrain(retry, 1, 600) * 1000UL;
       if (status == "approved") {
         state = CS_ONLINE;
+        controlLinkOk();  // the failsafe in control.cpp switches the heater off when this stops
         ackN = 0;
         logSent = lastLog;
         runCommands(resp);
@@ -372,12 +427,13 @@ static void syncTask(void*) {
       }
     } else {
       state = CS_NO_SERVER;
+      markNoServer();
       failures++;
       if (code == 400) {  // the server refuses this very body: drop what it may not like, or we would never get through
         if (++badRequests >= 3) { ackN = 0; logSent = lastLog; badRequests = 0; wlog(L_SRV_400); }
       }
       if (failures == 1 || failures % 20 == 0) wlog(L_SRV_FAIL, code, err.c_str(), (unsigned)failures);
-      wait = min<uint32_t>(3000 + failures * 2000UL, 30000);
+      wait = fsSyncRetryMs(failures);
     }
     vTaskDelay(pdMS_TO_TICKS(wait));
   }
@@ -390,6 +446,7 @@ void cloudSetup(const Settings& s) {
   cloudUsePsram();
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent(onWifiEvent);
   WiFi.setHostname(deviceId());
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfg.ssid, cfg.wpass);
@@ -413,9 +470,30 @@ void cloudLoop() {
     if (!otaStarted) { ArduinoOTA.begin(); otaStarted = true; }
     ArduinoOTA.handle();
 #endif
+    reconnectN = 0;
+    if (noServer && !hold && nowS() - noServerAt > FS_SERVER_RESTART_S) controlRestart(RW_SERVER);
   } else {
-    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); }
-    if (!hold && now - lastReconnect > 30000) { lastReconnect = now; WiFi.reconnect(); }
+    if (!wifiDownSince) { wifiDownSince = now ? now : 1; wlog(L_WIFI_DOWN); wlog(L_WIFI_REASON, (int)lastDiscReason); reconnectN = 0; lastReconnect = now; noServer = false; }
+    if (hold) return;  // the setup portal is testing a network of its own
+    uint32_t down = now - wifiDownSince;
+    // The link may be stuck in a state the driver's own retries do not leave (seen after a router failure), so the
+    // attempts get harder with time: a retry, then a fresh join, then the whole radio off and on, and in the end a restart.
+    if (down > FS_WIFI_RESTART_S * 1000UL) controlRestart(RW_WIFI);
+    if (now - lastReconnect < (reconnectN < 3 ? 8000UL : 20000UL)) return;
+    lastReconnect = now;
+    reconnectN++;
+    if (down > WIFI_RADIO_CYCLE_MS && reconnectN % 6 == 0) {
+      WiFi.disconnect(true);
+      delay(200);
+      WiFi.mode(WIFI_STA);
+      WiFi.setHostname(deviceId());
+      WiFi.begin(cfg.ssid, cfg.wpass);
+    } else if (reconnectN % 2 == 0) {
+      WiFi.disconnect(false);
+      WiFi.begin(cfg.ssid, cfg.wpass);
+    } else {
+      WiFi.reconnect();
+    }
   }
 }
 

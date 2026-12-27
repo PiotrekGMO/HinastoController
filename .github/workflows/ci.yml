@@ -43,5 +43,9 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall tools/smart-test.cpp -o smart-test
           ./smart-test
+          g++ -std=c++17 -O2 -Wall -I sniffer tools/failsafe-test.cpp -o failsafe-test
+          ./failsafe-test
+          g++ -std=c++17 -O2 -Wall -I sniffer tools/failsafe-sim.cpp -o failsafe-sim
+          ./failsafe-sim > /dev/null
       - name: Signing chain (signer in Python, verifier of the firmware in C++)
         run: sh tools/test-signing.sh

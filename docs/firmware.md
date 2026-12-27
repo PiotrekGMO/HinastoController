@@ -65,9 +65,8 @@ box *allow plain HTTP* is ticked (for a server in your own network without a val
 clear, and an update is never taken over HTTP.
 
 Who may change a configured controller: the portal opened with the button (or from the serial console) is trusted, the person
-is at the device. A portal that opened **by itself** (no configuration at boot is fine, it needs no key; but also after 3 minutes
-without WiFi) is an open access point on a configured controller, so its form must carry the enrollment key stored in the
-controller. If the server address changes, the controller makes a **new secret** (the old one never reaches another host) and must
+is at the device. A configured controller never opens the portal by itself (it keeps trying to reconnect when the WiFi is lost,
+see Link loss below); an unconfigured one opens it at boot and needs no key. If the server address changes, the controller makes a **new secret** (the old one never reaches another host) and must
 be approved there like a new controller. The enrollment key is sent only until the server has approved the controller. Hold BOOT
 for 10 s for a factory reset (also forgets smart mode; the controller gets a new secret, so delete its old record in the panel).
 
@@ -107,3 +106,44 @@ update or a power failure, a heater that smart was running and that is found sto
 again. A factory reset, or pairing the controller with another heater, forgets smart mode. Time is counted in seconds of a
 64-bit clock, and deadlines in `control.cpp` are compared wrap-safe, so the 49.7 day wrap of `millis()` changes nothing.
 Constants are in `smartcfg`. The thermal model of the simulation is a guess: watch the first runs in the panel console and tune.
+
+## Link loss: the heater is switched off
+
+If the controller has no successful, approved sync with the server for **60 s** (WiFi gone, router dead, server down, sync
+stuck), it switches the heater off on its own (`failsafe.h`, glue in `control.cpp`): it presses power off over the radio,
+confirms "cooling" or "off", and repeats every 30 s while the heater is silent or still running. Smart mode is switched off
+too, so it cannot start the heater again; after the link is back, start smart again from the panel. The check also runs
+for 60 s after boot, so a controller that restarts without a network does not leave a heater running, and it covers a heater
+started with the original remote during the outage. The log shows `awaria łączności...` and `łączność wróciła`. The
+logic is tested by `tools/failsafe-test.cpp`.
+
+WiFi recovery: every 8 s (later 20 s) a reconnect or a fresh join, after 5 min the radio is switched off and on now and
+then, after 15 min the controller restarts. The heater is already off by then.
+
+## Automatic restarts and the watchdog
+
+The controller restarts itself when it is stuck, **at most twice in a row**: after 15 min without WiFi, after 10 min with WiFi but without one successful
+sync (a stuck TLS stack), and by the hardware watchdog when the heater task, the sync task or `loop()` makes no progress for
+150 s (the chip resets at 180 s). The heater has been switched off by the failsafe long before any of these. The reason is written to
+the log at the next boot (`poprzedni restart: ...`), together with watchdog, panic and brownout resets, so it reaches the panel
+with the first sync. A restart never happens during an update or while the setup portal tests settings.
+
+The count of such restarts (including watchdog and panic resets) is kept across restarts; after two of them the controller does
+not restart on its own any more (and the watchdog is not started), the log says `limit 2 restartów...`. The count is cleared by
+a power-on and after 10 minutes of uptime with a working link.
+
+## Connection to the server (what the sync does and what its log lines mean)
+
+The sync path keeps one persistent `HTTPClient` and one TLS connection, so a normal sync is a request on an open connection
+and not a new TCP + TLS handshake. When a connection that was kept open turns out to be closed by the server (an immediate
+error `-2`..`-5`), the request is repeated once on a new one. Limits: connect 8 s, TLS handshake 15 s, response 20 s.
+
+A failed request writes `HTTP <code>, TLS <n>, <ms> ms, free/block of the internal heap, PSRAM` to the log, for the first
+failure and then every 20th. Codes: `-1` could not connect or the handshake failed, `-5` connection lost, `-11` no answer in time.
+`TLS` is the last error of the TLS layer: a negative number is a real mbedtls error (`-80` = `-0x50` connection reset by the peer,
+`-29312` = `-0x7280` the peer closed the connection during the handshake); a positive one is only the socket number after a
+successful handshake, so the failure came later. The text in the following `serwer: ...` line can be left over from an earlier error.
+
+When the WiFi drops, the log also says the driver's reason code: 2 authentication expired, 8 the controller left, 15 4-way
+handshake timeout, 200 beacon timeout (the access point went silent), 201 network not found, 205 connection failed.
+Modem sleep is not a cause on the ESP32-S2: the core starts with it off.

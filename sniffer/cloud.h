@@ -8,7 +8,6 @@ enum CloudState : uint8_t { CS_WIFI_DOWN, CS_NO_SERVER, CS_PENDING, CS_REJECTED,
 void cloudSetup(const Settings& s);  // joins WiFi, starts the sync task
 void cloudLoop();                    // call from loop(): OTA and WiFi supervision
 CloudState cloudState();
-bool cloudWifiLostLong();            // no WiFi for minutes: the caller may open the setup portal
 
 // While the setup portal tests new settings the sync task must stay away from WiFi.
 void cloudHold(bool hold);

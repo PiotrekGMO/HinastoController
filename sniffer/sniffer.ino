@@ -9,6 +9,7 @@
 #include "ui.h"
 #include "cloud.h"
 #include "portal.h"
+#include <esp_task_wdt.h>
 
 const char* HELP = "setup: wifi | wifitx <dBm> | cfg show|ssid|pass|api|key|id|ins|save|erase | cfg find | portal [lan] | restart | log | verbose 0|1 | status\ncmds: scan | f <MHz> | mode ook|fsk | thr <dBm> | cap | rssi | "
                    "heater [s] | heater1 [s] | fh <MHz> | addr <hex8> | wake | send <hex cmd> [yes] | v1 up|down|off|menu|mode|on yes|poll|restart yes | boot";
@@ -643,6 +644,8 @@ void handle(String line) {
   else if (line.length()) Serial.println(HELP);
 }
 
+static bool cloudOn = false;  // the cloud client runs (the controller is configured)
+
 void setup() {
   uiSetup();
   pinMode(PIN_GDO0, INPUT);
@@ -653,8 +656,10 @@ void setup() {
   initRadio();
   bool configured = settingsLoad(cfg);
   controlSetup(cfg);
+  cloudOn = configured;
   if (configured) cloudSetup(cfg);
   else portalStart(cfg, false);  // nothing to connect to yet: open the setup portal
+  controlWatchdogStart();  // after the long steps of the setup; loop() feeds it
   Serial.println(HELP);
 }
 
@@ -675,10 +680,12 @@ void loop() {
   uiTick();
   portalLoop();
   if (!portalActive()) cloudLoop();
+  controlFailsafe();  // also while the portal is open: it needs nothing but the radio
+  if (controlTasksAlive(cloudOn)) esp_task_wdt_reset();  // a hung heater or sync task stops the feeding: the chip restarts
   if (uiPortalRequested() && !portalActive()) portalStart(cfg, false, true);  // the button: the person is at the device
-  else if (cloudWifiLostLong() && !portalActive()) portalStart(cfg, false);  // the WiFi settings may be wrong or the router replaced
   if (Serial.available()) {
     String line = Serial.readStringUntil('\n');
+    esp_task_wdt_reset();  // a console command may take minutes
     xSemaphoreTake(radioMux, portMAX_DELAY);  // the web worker task uses the radio too
     handle(line);
     xSemaphoreGive(radioMux);

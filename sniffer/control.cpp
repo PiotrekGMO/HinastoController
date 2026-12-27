@@ -4,7 +4,10 @@
 #include "control.h"
 #include <Preferences.h>
 #include <esp_timer.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 #include "smart.h"
+#include "failsafe.h"
 #include "textutil.h"
 
 SemaphoreHandle_t radioMux = nullptr;
@@ -173,6 +176,7 @@ static void describe(char* out, size_t n, uint8_t page, uint8_t sub, int v) {
 }
 
 static bool pollOnce(Heater& h) {
+  controlBeat(false);
   memcpy(v1Addr, h.addr, 3);
   v1Hdr = h.hdr;
   uint8_t b[12];
@@ -373,6 +377,7 @@ static const char* jobSniff(int seconds) {
   uint32_t t0 = millis();
   while (millis() - t0 < (uint32_t)seconds * 1000UL) {
     if (abortReq) break;
+    controlBeat(false);
     uint8_t b[12];
     if (!v1RawFrame(b, 500)) continue;
     if (b[0] != 0x2B) { junk++; continue; }
@@ -568,6 +573,124 @@ static void smartTick() {
   if (xQueueSend(jobQ, &j, 0) == pdTRUE && !h.busy) h.busy = ACT_NAME[j.act];
 }
 
+// Power off wins over everything: it interrupts the running job or the background page walk (the worker clears the
+// flag when the off job starts), goes to the front of the queue, and finds room even when the queue is full.
+static bool queueOff(int hi, int cmdId) {
+  Job j = {(uint8_t)hi, A_OFF, 0, cmdId};
+  abortReq = true;
+  if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) {
+    xQueueReset(jobQ);
+    if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) { abortReq = false; return false; }
+  }
+  if (!heaters[hi].busy) heaters[hi].busy = ACT_NAME[A_OFF];  // reject a second request until the worker has started
+  return true;
+}
+
+// ---- failsafe: no contact with the server for FS_LOST_S seconds -> heater off (logic in failsafe.h) ----
+static volatile uint32_t linkOkAt = 0;  // secs() of the last good sync; set at boot and after a failed update, so those get a grace period
+static Failsafe failsafe;
+
+void controlLinkOk() { linkOkAt = secs(); }
+
+// ---- why the controller restarted, and a watchdog over its three tasks ----
+RTC_NOINIT_ATTR static uint32_t rstMark;  // survives a software restart: RST_MAGIC | RestartWhy
+static const uint32_t RST_MAGIC = 0x484E5200;  // "HNR", the reason is in the low byte
+
+// At most FS_MAX_RESTARTS restarts in a row that the controller makes on its own (no WiFi, no server, a hang): a restart
+// that does not cure the problem is not tried again. The count survives a restart (RTC memory) and is cleared by a power-on
+// or by 10 minutes of a working link.
+RTC_NOINIT_ATTR static uint32_t rstCount;  // RST_CNT_MAGIC | restarts so far
+static const uint32_t RST_CNT_MAGIC = 0x484E4300;
+static RestartBudget loadBudget() { RestartBudget b; b.used = (rstCount & 0xFFFFFF00) == RST_CNT_MAGIC ? (int)(rstCount & 0xFF) : 0; return b; }
+static void saveBudget(const RestartBudget& b) { rstCount = RST_CNT_MAGIC | (uint32_t)b.used; }
+
+void controlRestart(RestartWhy why) {
+  RestartBudget b = loadBudget();
+  if (!b.take()) {
+    static bool said = false;
+    if (!said) { said = true; wlog(L_RST_LIMIT); }
+    return;
+  }
+  saveBudget(b);
+  rstMark = RST_MAGIC | why;
+  Serial.flush();
+  delay(100);
+  ESP.restart();
+}
+
+// The log of the controller lives in RAM and the server cannot be reached when the restart is made because of it, so the
+// reason is written at the next boot: it then travels to the panel with the first sync.
+static void logResetReason() {
+  const char* why = nullptr;
+  esp_reset_reason_t r = esp_reset_reason();
+  if (r == ESP_RST_SW && (rstMark & 0xFFFFFF00) == RST_MAGIC) {
+    uint8_t w = rstMark & 0xFF;
+    why = w == RW_WIFI ? L_WIFI_RESTART : w == RW_SERVER ? L_RST_SERVER : nullptr;
+  } else if (r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT) why = L_RST_WDT;
+  else if (r == ESP_RST_PANIC) why = L_RST_PANIC;
+  else if (r == ESP_RST_BROWNOUT) why = L_RST_BROWNOUT;
+  rstMark = 0;
+  RestartBudget b = loadBudget();
+  if (r == ESP_RST_POWERON) b.powerOn();
+  else if (r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT || r == ESP_RST_PANIC)
+    b.selfReset();  // the chip restarted itself: counts too
+  saveBudget(b);
+  if (why) wlog(L_RST_PREV, why);
+}
+
+// loop() feeds the hardware watchdog only while the heater task and the sync task both report progress, so a hang of any
+// of the three ends in a restart (the heater is already switched off by the failsafe long before that).
+static const uint32_t WD_TASK_S = 150;  // a task silent for this long counts as hung
+static const uint32_t WD_HW_S = 180;    // the chip resets when loop() has not fed the watchdog for this long
+static volatile uint32_t beatSync = 0, beatWorker = 0;
+
+void controlBeat(bool sync) { (sync ? beatSync : beatWorker) = secs(); }
+
+bool controlTasksAlive(bool syncExpected) {
+  if (otaBusy) return true;  // a download and the flash write take as long as they take
+  uint32_t n = secs();
+  if (n - beatWorker > WD_TASK_S) return false;
+  if (syncExpected && n - beatSync > WD_TASK_S) return false;
+  return true;
+}
+
+void controlWatchdogStart() {
+  beatSync = beatWorker = secs();
+  if (!loadBudget().watchdogAllowed()) return;  // the restarts did not help: no more of them
+  esp_task_wdt_config_t c = {};
+  c.timeout_ms = WD_HW_S * 1000;
+  c.idle_core_mask = 1;  // the ESP32-S2 has one core
+  c.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&c) != ESP_OK) esp_task_wdt_init(&c);
+  esp_task_wdt_add(nullptr);  // the task that calls this: loop()
+}
+
+// Called from loop() and not from the worker task on purpose: the worker can be inside a long job (a walk through many
+// levels), and the off request has to interrupt exactly that.
+void controlFailsafe() {
+  static uint32_t next = 0;
+  uint32_t now = millis();
+  if (!reached(now, next)) return;
+  next = now + 2000;
+  { RestartBudget b = loadBudget(); if (b.used) { b.tick(secs(), secs() - linkOkAt < FS_LOST_S); saveBudget(b); } }  // 10 minutes up with a working link clear the count
+  Heater& h = heaters[0];
+  if (!h.enabled) return;
+  FsIn in;
+  in.now = secs();
+  in.linkOk = linkOkAt;
+  in.fresh = h.seen && now - h.seen < 20000;
+  in.run = h.run == RUN_OFF ? FS_OFF : h.run == RUN_COOLING ? FS_COOLING : h.run == RUN_UNKNOWN ? FS_UNKNOWN : FS_ACTIVE;
+  in.offPending = h.busy == ACT_NAME[A_OFF];
+  FsOut o = failsafe.step(in);
+  if (o.logBack) wlog(L_FAILSAFE_BACK);
+  if (!o.sendOff) return;
+  if (o.logTrip) {
+    wlog(L_FAILSAFE_TRIP, (unsigned long)FS_LOST_S);
+    smartStop(L_STOP_LINK);  // smart must not start the heater again
+  }
+  if (!queueOff(0, 0)) wlog(L_E_QUEUE_FULL);
+}
+
 // Background routine: poll at the remote's rate; while the heater runs, step through the chamber and voltage
 // pages every infoEveryMs and come back to the main page. It never sets "busy" (the controls stay usable),
 // yields to any queued command, retries a failed read quickly and then falls back to the normal interval.
@@ -577,6 +700,7 @@ static void workerTask(void*) {
   uint8_t infoFails[2] = {0, 0};
   for (;;) {
     Job j;
+    controlBeat(false);
     if (otaBusy) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
     dhtTick();
     smartTick();
@@ -735,13 +859,7 @@ bool controlSubmit(int hi, const String& a, int v, int cmdId, String& err) {
     return false;
   }
   if (j.act == A_OFF) {
-    // Power off wins over everything: it interrupts the running job or the background page walk (the worker clears the
-    // flag when the off job starts), goes to the front of the queue, and finds room even when the queue is full.
-    abortReq = true;
-    if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) {
-      xQueueReset(jobQ);
-      if (xQueueSendToFront(jobQ, &j, 0) != pdTRUE) { abortReq = false; err = L_E_QUEUE_FULL; return false; }
-    }
+    if (!queueOff(hi, cmdId)) { err = L_E_QUEUE_FULL; return false; }
   } else {
     if (a != "sniff") smartStop(L_STOP_MANUAL);  // the user took over, but only for a command that is really accepted
     if (xQueueSend(jobQ, &j, 0) != pdTRUE) { err = L_E_QUEUE_FULL; return false; }
@@ -824,7 +942,10 @@ bool controlIdle() {
   return !heaters[0].busy && !heaters[1].busy && uxQueueMessagesWaiting(jobQ) == 0;
 }
 
-void controlSetOtaBusy(bool busy) { otaBusy = busy; }
+void controlSetOtaBusy(bool busy) {
+  otaBusy = busy;
+  if (!busy) linkOkAt = secs();  // the sync task was busy with the download: a failed update must not look like a lost link
+}
 void controlSetVerbose(bool on) { logVerbose = on; }
 
 void controlStatus() {
@@ -878,9 +999,11 @@ void controlSetup(const Settings& s) {
       smart.restore(wasOn, tries);  // a heater that smart was running and that is found stopped now ends smart mode
     }
   }
+  linkOkAt = secs();  // grace period after boot: WiFi, clock and TLS need a while
   pinMode(DHT_PWR_PIN, OUTPUT);
   digitalWrite(DHT_PWR_PIN, HIGH);
   envPowerAt = millis();
   wlog(L_BOOT, FW_VERSION, __DATE__, __TIME__, heaters[0].enabled ? L_REMOTE_SET : L_REMOTE_UNSET);
+  logResetReason();
   xTaskCreate(workerTask, "heater", 5120, nullptr, 1, nullptr);
 }
